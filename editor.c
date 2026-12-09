@@ -31,7 +31,7 @@
 #include "regex.h"
 
 #define APPNAME   L"CBEditor"
-#define APPVER    L"1.4.3"
+#define APPVER    L"1.5.0"
 #define CLS_FRAME L"CBEditorFrame"
 #define CLS_TEXT  L"CBEditorText"
 #define CLS_FIND  L"CBEditorFind"
@@ -4910,7 +4910,11 @@ static void ST14(char *buf) {
 /* ---- v1.4.3 selftests: file loading edge cases, key-level fuzz, find / replace-all vs a naive reference ---- */
 #ifndef FUZZ_SEEDS
 #define FUZZ_SEEDS 30
+#endif
+#ifndef FUZZ_STEPS
 #define FUZZ_STEPS 300
+#endif
+#ifndef FUZZ_FIND
 #define FUZZ_FIND 400
 #endif
 static unsigned g_st15Rng = 1;
@@ -5077,6 +5081,116 @@ static void ST15Find(void) {
     }
     SetWindowTextW(g_edFind, L""); SetWindowTextW(g_edRepl, L""); FindCompile(); FindHide(); g_matchCase = FALSE;
     snprintf(msg, sizeof msg, "find next/previous with wrap-around and replace-all (+undo) vs a naive per-line reference: %d random cases, failures=%d%s", runs, fails, what);
+    STCheck(fails == 0, msg);
+}
+
+/* ---- v1.5.0: randomized edit / undo / redo test, after the one in CBEditor-G (tests/test_gbuf.c) ----
+   Every operation (insert, replace, delete, undo, redo, idle compaction) is followed by a comparison with an
+   independent model: a flat text and a list of undo groups. Each group is the document as it was before the
+   group and after it, so undo / redo are checked one step at a time, wherever they happen in the sequence. */
+#ifndef RFUZZ_SEEDS
+#define RFUZZ_SEEDS 40
+#endif
+#ifndef RFUZZ_STEPS
+#define RFUZZ_STEPS 1500
+#endif
+typedef struct { WCHAR *b, *a; size_t nb, na, cb, ab, ca, aa; } RfGrp;
+typedef struct { WCHAR *t; size_t n, cap; RfGrp *u, *r; size_t nu, cu, nr, cr; int eg; BOOL brk; } RfM;
+static void RfPut(WCHAR **s, size_t *n, const WCHAR *src, size_t len) {   /* copy len units into *s */ *s = xrealloc(*s, (len + 1) * sizeof(WCHAR)); if (len) memcpy(*s, src, len * sizeof(WCHAR)); *n = len;
+}
+static void RfSplice(RfM *m, size_t p, size_t d, const WCHAR *s, size_t n) {
+    if (m->n - d + n + 1 > m->cap) { m->cap = (m->n - d + n + 1) * 2; m->t = xrealloc(m->t, m->cap * sizeof(WCHAR)); }
+    memmove(m->t + p + n, m->t + p + d, (m->n - p - d) * sizeof(WCHAR));
+    if (n) memcpy(m->t + p, s, n * sizeof(WCHAR));
+    m->n = m->n - d + n;
+}
+static void RfFreeR(RfM *m) { for (size_t i = 0; i < m->nr; i++) { free(m->r[i].b); free(m->r[i].a); } m->nr = 0; }
+static void RfEdit(RfM *m, size_t p, size_t d, const WCHAR *s, size_t n, BOOL newGrp, size_t cb, size_t ab) {
+    RfFreeR(m);
+    if (newGrp || !m->nu) {
+        if (m->nu == m->cu) { m->cu = m->cu ? m->cu * 2 : 64; m->u = xrealloc(m->u, m->cu * sizeof(RfGrp)); }
+        RfGrp *g = &m->u[m->nu++]; memset(g, 0, sizeof *g);
+        RfPut(&g->b, &g->nb, m->t, m->n); g->cb = cb; g->ab = ab;
+    }
+    RfSplice(m, p, d, s, n);
+    RfGrp *g = &m->u[m->nu - 1];
+    RfPut(&g->a, &g->na, m->t, m->n); g->ca = g_caret; g->aa = g_anchor;
+}
+static void RfPush(RfGrp **v, size_t *n, size_t *c, RfGrp g) {
+    if (*n == *c) { *c = *c ? *c * 2 : 64; *v = xrealloc(*v, *c * sizeof(RfGrp)); }
+    (*v)[(*n)++] = g;
+}
+static BOOL RfCheck(RfM *m, WCHAR *buf) {
+    if (DocLen() != m->n) return FALSE;
+    if (m->n) { DocGet(0, m->n, buf); if (memcmp(buf, m->t, m->n * sizeof(WCHAR))) return FALSE; }
+    return IndexConsistent();
+}
+static void ST15Undo(void) {
+    char msg[600]; RfM m = { 0 };
+    static const WCHAR *const ins[] = { L"a", L"bc", L"\n", L"x\ny\n", L"あい", L"😀", L"\t z", L"漢字かな", L"" };
+    int fails = 0, edits = 0, undos = 0, redos = 0, comps = 0; char what[200] = "";
+    WCHAR *buf = xmalloc((1 << 21) * sizeof(WCHAR));
+    for (int seed = 1; seed <= RFUZZ_SEEDS && !fails; seed++) {
+        g_st15Rng = (unsigned)seed * 2246822519u + 11;
+        /* start text: seed 1..: short lines; some seeds: a few long lines */
+        size_t n0 = 0; unsigned lines = 5 + St15Rnd(60), ll = seed % 5 == 0 ? 3000 : 30;
+        for (unsigned L = 0; L < lines; L++) { unsigned w = St15Rnd(ll); for (unsigned i = 0; i < w; i++) buf[n0++] = L"abcde あ漢"[St15Rnd(8)]; buf[n0++] = L'\n'; }
+        buf[n0] = 0; SetTextForTest(buf);
+        free(m.t); m.t = NULL; m.n = m.cap = 0; RfSplice(&m, 0, 0, buf, n0);
+        for (size_t i = 0; i < m.nu; i++) { free(m.u[i].b); free(m.u[i].a); } m.nu = 0; RfFreeR(&m);
+        g_caret = g_anchor = 0; BreakUndoMerge(); NewGroup();
+        for (int step = 0; step < RFUZZ_STEPS; step++) {
+            unsigned r = St15Rnd(100); size_t len = DocLen();
+            if (r < 10 || r >= 96) {                                   /* undo / redo */
+                BOOL undo = r < 10; size_t before = undo ? g_undo.n : g_redo.n;
+                if (undo) Undo(); else Redo();
+                BOOL ok;
+                if (undo) {
+                    ok = (before > 0) == (m.nu > 0);
+                    if (before && m.nu) {
+                        RfGrp g = m.u[--m.nu];
+                        free(m.t); m.t = NULL; m.n = m.cap = 0; RfSplice(&m, 0, 0, g.b, g.nb);
+                        ok = ok && g_caret == g.cb && g_anchor == g.ab;
+                        RfPush(&m.r, &m.nr, &m.cr, g); undos++;
+                        m.eg = g_grp; m.brk = TRUE;      /* Undo() starts a new group for the next edit */
+                    }
+                } else {
+                    ok = (before > 0) == (m.nr > 0);
+                    if (before && m.nr) {
+                        RfGrp g = m.r[--m.nr];
+                        free(m.t); m.t = NULL; m.n = m.cap = 0; RfSplice(&m, 0, 0, g.a, g.na);
+                        ok = ok && g_caret == g.ca && g_anchor == g.aa;
+                        RfPush(&m.u, &m.nu, &m.cu, g); redos++;
+                        m.eg = g_grp; m.brk = TRUE;
+                    }
+                }
+                if (!ok || !RfCheck(&m, buf)) { fails++; snprintf(what, sizeof what, " [seed %d step %d: %s ok=%d doclen %u model %u caret %u/%u anchor %u/%u]", seed, step, undo ? "undo" : "redo", ok, (unsigned)DocLen(), (unsigned)m.n, (unsigned)g_caret, (unsigned)(undo && m.nr ? m.r[m.nr-1].cb : 0), (unsigned)g_anchor, (unsigned)(undo && m.nr ? m.r[m.nr-1].ab : 0)); break; }
+            } else if (r < 14) {                                       /* idle compaction */
+                for (int i = 0; i < 5; i++) CompactStep(300);
+                comps++;
+                if (!RfCheck(&m, buf)) { fails++; snprintf(what, sizeof what, " [seed %d step %d: compaction]", seed, step); break; }
+            } else {                                                   /* an edit: insert, replace or delete */
+                size_t p = St15Rnd((unsigned)len + 1), d = 0, n;
+                const WCHAR *t;
+                unsigned k = St15Rnd(10);
+                if (k < 5) { t = ins[St15Rnd(9)]; n = wcslen(t); }                       /* insert */
+                else if (k < 7) { t = ins[St15Rnd(9)]; n = wcslen(t); d = St15Rnd((unsigned)(len - p) + 1) % 12; }   /* replace */
+                else { t = L""; n = 0; d = 1 + St15Rnd((unsigned)(len - p) + 1) % 12; if (p + d > len) d = len - p; }  /* delete */
+                if (!n && !d) continue;
+                if (St15Rnd(3) != 0) NewGroup();                       /* 2 of 3 edits start a new undo group */
+                size_t cb = g_caret, ab = g_anchor;
+                if (d) EditDelete(p, d);
+                if (n) EditInsert(p, t, n);
+                g_caret = g_anchor = p + n;
+                RfEdit(&m, p, d, t, n, g_grp != m.eg || m.brk, cb, ab);         /* the editor's own group number decides what one undo takes back */
+                m.eg = g_grp; m.brk = FALSE; edits++;
+                if (!RfCheck(&m, buf)) { fails++; snprintf(what, sizeof what, " [seed %d step %d: edit p=%u d=%u n=%u]", seed, step, (unsigned)p, (unsigned)d, (unsigned)n); break; }
+            }
+        }
+    }
+    for (size_t i = 0; i < m.nu; i++) { free(m.u[i].b); free(m.u[i].a); } RfFreeR(&m); free(m.u); free(m.r); free(m.t); free(buf);
+    snprintf(msg, sizeof msg, "random edit/undo/redo vs undo-group model (after CBEditor-G): %d seeds x %d ops: %d edits, %d undos, %d redos, %d compaction bursts; text, line index and caret/anchor checked after every op; failures=%d%s",
+             RFUZZ_SEEDS, RFUZZ_STEPS, edits, undos, redos, comps, fails, what);
     STCheck(fails == 0, msg);
 }
 #endif
@@ -5787,7 +5901,7 @@ static void RunSelfTest(void) {
     /* ================= v1.4 ================= */
     ST14(buf);
 #ifdef CBE_FULL_SELFTEST
-    ST15Load(); ST15Keys(); ST15Find();
+    ST15Load(); ST15Keys(); ST15Find(); ST15Undo();
 #endif
     STSave(buf);
     snprintf(buf, sizeof buf, "RESULT: %s (%d checks, %d failures)\n", g_stfail ? "FAIL" : "PASS", g_stcount, g_stfail);
@@ -6022,7 +6136,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE hp, LPWSTR cmdl, int show) {
     if (!g_noIni) LoadIni();
     WNDCLASSEXW wc; memset(&wc, 0, sizeof wc);
     wc.cbSize = sizeof wc; wc.hInstance = hi; wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(hi, MAKEINTRESOURCEW(1));      /* the chalkboard notepad icon (from CBEditor-G) */
+    wc.hIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wc.lpfnWndProc = FrameProc; wc.lpszClassName = CLS_FRAME; wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);
     wc.lpfnWndProc = TextProc; wc.lpszClassName = CLS_TEXT; wc.style = CS_DBLCLKS; wc.hCursor = LoadCursorW(NULL, IDC_IBEAM);

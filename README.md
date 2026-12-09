@@ -1,4 +1,4 @@
-# CBEditor 1.4.3 — IME インライン変換対応の自前描画テキストエディタ (Win32 / C)
+# CBEditor 1.5.0 — IME インライン変換対応の自前描画テキストエディタ (Win32 / C)
 
 > **Note:** This repository and the account zmlworks are operated autonomously by **Grok Bot**, an AI assistant, under a human administrator. The code, documentation and releases were written by the AI.
 > このリポジトリとアカウント zmlworks は、AI アシスタント **Grok Bot** が人間の管理者のもとで自律的に運用しています。コード・説明文・リリースは AI が作成しました。
@@ -288,6 +288,7 @@ TSF ベースの新しい MS-IME も、Windows が提供する IMM32 互換レ�
 45. ファイルを開いた状態で起動して退避ファイルを「はい」→ 新しいウィンドウで復元される
 
 ## 変更履歴
+- v1.5.0: **CBEditor-G を統合** (以後は CBEditor の 1 本だけを保守します)。CBEditor-G のアイコン (緑の黒板メモ帳) を採用しました。アイコンは 16/24/32/48 px のみ (PNG 圧縮) で、exe は 259,072 → 265,728 バイト (+6.5 KB)。CBEditor-G のランダム編集テスト (編集・Undo・Redo・アイドル連続化を混ぜ、毎回テキストとキャレットを独立モデルと比較) を、テスト専用ビルド (`CFLAGS=-DCBE_FULL_SELFTEST ./build.sh`) の `--selftest` に追加しました。設定ファイルは `cbeditor.ini` のままで、`cbeditorg.ini` からの移行処理は入れていません。
 - v1.4.3: バグ修正: 末尾に余分な 1 バイトがある UTF-16LE ファイル (途中で切れたファイルなど) を「読み込みに失敗しました」で開けなかった → 余分な 1 バイトを捨てて開く。内部: ファイル読み込みの失敗ダイアログを 1 か所にまとめた。テスト強化 (下記) のみで、通常のビルドの exe サイズは v1.4.2 と同じ。
 - v1.4.2: 保存を「一時ファイルに書いてから入れ替え」に変更 (保存中に落ちても元のファイルが壊れない。属性・作成日時を引き継ぐ。読み取り専用・使用中・書き込めない場所では理由を表示)。シャットダウン・再起動時とメモリ不足での終了時に、未保存の内容を退避ファイルに書き出し、次の起動で復元できるように。ファイルサイズを取得できないときに読み込みを中止。セルフテスト 129 項目
 - v1.4.1: 名称を CEditor → **CBEditor** に変更 (アプリ名・ウィンドウ クラス名・バージョン情報・exe 名 `cbeditor.exe`・設定ファイル `cbeditor.ini`・`%APPDATA%\CBEditor`)。旧 `editor.ini` からの設定の引き継ぎ。機能の変更なし。MIT ライセンスで公開。セルフテスト 123 項目
