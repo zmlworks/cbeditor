@@ -31,7 +31,7 @@
 #include "regex.h"
 
 #define APPNAME   L"CBEditor"
-#define APPVER    L"1.4.2"
+#define APPVER    L"1.4.3"
 #define CLS_FRAME L"CBEditorFrame"
 #define CLS_TEXT  L"CBEditorText"
 #define CLS_FIND  L"CBEditorFind"
@@ -1430,12 +1430,13 @@ static void RecoveryStartup(const WCHAR *arg) {
 }
 /* The file is read in chunks and each chunk is decoded straight into the original-text buffer, so the
    raw bytes are never held as a whole. UTF-8 BOM / UTF-16LE BOM / strict UTF-8, else Shift_JIS (CP932). */
+static void LoadErr(const WCHAR *m) { if (!g_loadQuiet) MessageBoxW(g_frame, m, APPNAME, MB_ICONERROR); }
 static BOOL LoadFile(const WCHAR *path) {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    if (f == INVALID_HANDLE_VALUE) { if (!g_loadQuiet) MessageBoxW(g_frame, L"ファイルを開けません。", APPNAME, MB_ICONERROR); return FALSE; }
+    if (f == INVALID_HANDLE_VALUE) { LoadErr(L"ファイルを開けません。"); return FALSE; }
     LARGE_INTEGER sz;
-    if (!GetFileSizeEx(f, &sz)) { CloseHandle(f); MessageBoxW(g_frame, L"読み込みに失敗しました。", APPNAME, MB_ICONERROR); return FALSE; }
-    if (sz.QuadPart > 0x7FFFFFF0LL) { CloseHandle(f); MessageBoxW(g_frame, L"ファイルが大きすぎます (2GB 以上)。", APPNAME, MB_ICONERROR); return FALSE; }
+    if (!GetFileSizeEx(f, &sz)) { CloseHandle(f); LoadErr(L"読み込みに失敗しました。"); return FALSE; }
+    if (sz.QuadPart > 0x7FFFFFF0LL) { CloseHandle(f); LoadErr(L"ファイルが大きすぎます (2GB 以上)。"); return FALSE; }
     HCURSOR oc = SetCursor(LoadCursorW(NULL, IDC_WAIT));
     DWORD n = (DWORD)sz.QuadPart, rd = 0, skip = 0;
     BYTE h[3] = { 0, 0, 0 };
@@ -1444,12 +1445,13 @@ static BOOL LoadFile(const WCHAR *path) {
     if (n >= 3 && h[0] == 0xEF && h[1] == 0xBB && h[2] == 0xBF) { enc = 1; skip = 3; }
     else if (n >= 2 && h[0] == 0xFF && h[1] == 0xFE) { enc = 3; skip = 2; }
     if (g_loadHdr) {                        /* recovery file: UTF-16LE text after its header line */
-        if (enc != 3 || g_loadHdr > n) { CloseHandle(f); MessageBoxW(g_frame, L"読み込みに失敗しました。", APPNAME, MB_ICONERROR); return FALSE; }
+        if (enc != 3 || g_loadHdr > n) { CloseHandle(f); LoadErr(L"読み込みに失敗しました。"); return FALSE; }
         skip = g_loadHdr;
     }
+    if (enc == 3) n -= (n - skip) & 1;      /* UTF-16LE: a stray last byte is dropped */
     size_t cap = enc == 3 ? (n - skip) / 2 : n, wn = 0;   /* UTF-8 / CP932: at most one unit per byte */
     WCHAR *w = OrgAlloc(cap); BYTE *b = malloc(LOAD_CHUNK + 8);
-    if (!w || !b) { free(b); OrgFree(w); CloseHandle(f); SetCursor(oc); MessageBoxW(g_frame, L"メモリ不足です。", APPNAME, MB_ICONERROR); return FALSE; }
+    if (!w || !b) { free(b); OrgFree(w); CloseHandle(f); SetCursor(oc); LoadErr(L"メモリ不足です。"); return FALSE; }
     UINT cp = CP_UTF8; DWORD flags = enc == 0 ? MB_ERR_INVALID_CHARS : 0;
     for (BOOL again = TRUE; ok && again; ) {    /* one decoding pass; repeated as CP932 if strict UTF-8 fails */
         again = FALSE;
@@ -1474,7 +1476,7 @@ static BOOL LoadFile(const WCHAR *path) {
         }
     }
     CloseHandle(f); free(b);
-    if (!ok) { OrgFree(w); SetCursor(oc); MessageBoxW(g_frame, L"読み込みに失敗しました。", APPNAME, MB_ICONERROR); return FALSE; }
+    if (!ok) { OrgFree(w); SetCursor(oc); LoadErr(L"読み込みに失敗しました。"); return FALSE; }
     wn = NormalizeNewlines(w, wn); w[wn] = 0;
     Decommit(w + wn + 1, w + cap + 1);      /* the part the text did not need (CRLF, multi-byte) */
     AdoptDoc(w, wn, cap);
@@ -4904,6 +4906,180 @@ static void ST14(char *buf) {
         SetFocus(g_hwnd);
     }
 }
+#ifdef CBE_FULL_SELFTEST                    /* build with CFLAGS=-DCBE_FULL_SELFTEST ./build.sh: adds the long fuzz tests (not in the release exe) */
+/* ---- v1.4.3 selftests: file loading edge cases, key-level fuzz, find / replace-all vs a naive reference ---- */
+#ifndef FUZZ_SEEDS
+#define FUZZ_SEEDS 30
+#define FUZZ_STEPS 300
+#define FUZZ_FIND 400
+#endif
+static unsigned g_st15Rng = 1;
+static unsigned St15Rnd(unsigned n) { g_st15Rng ^= g_st15Rng << 13; g_st15Rng ^= g_st15Rng >> 17; g_st15Rng ^= g_st15Rng << 5; return n ? g_st15Rng % n : 0; }
+static void ST15Load(void) {
+    char msg[1536];
+    WCHAR tmp[MAX_PATH], fp[MAX_PATH], keep[MAX_PATH * 4]; GetTempPathW(MAX_PATH, tmp); wcscpy(keep, g_path);
+    _snwprintf(fp, MAX_PATH, L"%lsced_st_edge.txt", tmp);
+    static const struct { const char *name; const char *bytes; int n; const WCHAR *text; int enc; } c[] = {
+        { "empty file", "", 0, L"", 0 },
+        { "UTF-8 BOM only", "\xEF\xBB\xBF", 3, L"", 1 },
+        { "UTF-16LE BOM only", "\xFF\xFE", 2, L"", 3 },
+        { "UTF-16LE BOM + stray byte", "\xFF\xFE" "A", 3, L"", 3 },
+        { "UTF-16LE with odd tail", "\xFF\xFE" "A\0\r\0\n\0" "B\0" "Z", 11, L"A\nB", 3 },
+        { "mixed CRLF / CR / LF / LF+CR", "a\r\nb\rc\nd\n\re", 11, L"a\nb\nc\nd\n\ne", 0 },
+        { "one LF", "\n", 1, L"\n", 0 },
+        { "no final newline", "abc", 3, L"abc", 0 },
+        { "NUL bytes are dropped", "a\0b", 3, L"ab", 0 },
+        { "Shift_JIS", "\x82\xA0\x82\xA2", 4, L"あい", 2 },
+        { "UTF-8 emoji", "\xF0\x9F\x98\x80", 4, L"\xD83D\xDE00", 0 },
+    };
+    int fails = 0; char what[200] = "";
+    for (int i = 0; i < (int)(sizeof c / sizeof c[0]); i++) {
+        HANDLE f = CreateFileW(fp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); DWORD wr;
+        if (c[i].n) WriteFile(f, c[i].bytes, (DWORD)c[i].n, &wr, NULL);
+        CloseHandle(f);
+        SetTextForTest(L"old"); g_loadQuiet = TRUE; BOOL ok = LoadFile(fp); g_loadQuiet = FALSE;
+        ok = ok && g_enc == c[i].enc && DocEquals(c[i].text) && IndexConsistent() && !g_modified && g_caret == 0;
+        if (!ok) { fails++; snprintf(what + strlen(what), sizeof what - strlen(what), " [%s: len=%u enc=%d]", c[i].name, (unsigned)DocLen(), g_enc); }
+    }
+    {   /* a 9 MB single line, and a CRLF pair split by the 4 MB chunk border */
+        size_t N = 9u << 20; char *b = xmalloc(N + 8); memset(b, 'x', N);
+        HANDLE f = CreateFileW(fp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); DWORD wr;
+        WriteFile(f, b, (DWORD)N, &wr, NULL); CloseHandle(f);
+        SetTextForTest(L"old"); g_loadQuiet = TRUE; BOOL ok = LoadFile(fp); g_loadQuiet = FALSE;
+        if (!(ok && DocLen() == N && g_nl == 1 && IndexConsistent())) { fails++; strcat(what, " [9 MB line]"); }
+        size_t k = LOAD_CHUNK - 1; memset(b, 'a', k); b[k] = '\r'; b[k + 1] = '\n'; b[k + 2] = 'b';
+        f = CreateFileW(fp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        WriteFile(f, b, (DWORD)(k + 3), &wr, NULL); CloseHandle(f);
+        g_loadQuiet = TRUE; ok = LoadFile(fp); g_loadQuiet = FALSE;
+        if (!(ok && DocLen() == k + 2 && DocAt(k) == L'\n' && DocAt(k + 1) == L'b' && g_nl == 2 && IndexConsistent())) { fails++; strcat(what, " [CRLF at chunk border]"); }
+        free(b);
+    }
+    SetTextForTest(L"keep");
+    g_loadQuiet = TRUE; BOOL r = LoadFile(L"Z:\\no\\such\\file.txt"); g_loadQuiet = FALSE;
+    if (r || !DocEquals(L"keep")) { fails++; strcat(what, " [missing file]"); }
+    DeleteFileW(fp); wcscpy(g_path, keep); g_enc = 0; g_modified = FALSE;
+    snprintf(msg, sizeof msg, "load edge cases (empty, BOM only, odd UTF-16, mixed line ends, NUL, CP932, 9 MB line, chunk-border CRLF, missing file): failures=%d%s", fails, what);
+    STCheck(fails == 0, msg);
+}
+static BOOL St15Caret(void) {
+    size_t len = DocLen();
+    if (g_caret > len || g_anchor > len) return FALSE;
+    return !(g_caret > 0 && g_caret < len && IS_HI(DocAt(g_caret - 1)) && IS_LO(DocAt(g_caret))) &&
+           !(g_anchor > 0 && g_anchor < len && IS_HI(DocAt(g_anchor - 1)) && IS_LO(DocAt(g_anchor)));
+}
+static void ST15Keys(void) {
+    char msg[1536];
+    static const WCHAR cs[] = L"abcdefg  あいう漢字ｱ\t_.,0";
+    static const int nav[] = { VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT };
+    BOOL w0 = g_wrap, l0 = g_lineNo; int fails = 0, runs = 0; char what[400] = "";
+    for (int mode = 0; mode < 4 && !fails; mode++) {
+        g_wrap = mode & 1; g_lineNo = (mode >> 1) & 1; g_layoutVer++;
+        for (int seed = 1; seed <= FUZZ_SEEDS && !fails; seed++) {
+            g_st15Rng = (unsigned)(seed * 2654435761u + (unsigned)mode * 97u + 1);
+            WCHAR init[700]; size_t n = St15Rnd(600); unsigned nlRate = seed % 3 ? 40 : 400;   /* every 3rd run: very long lines */
+            for (size_t i = 0; i < n; i++) init[i] = St15Rnd(nlRate) == 0 ? L'\n' : cs[St15Rnd(sizeof cs / sizeof cs[0] - 1)];
+            init[n] = 0;
+            SetTextForTest(init); g_caret = g_anchor = St15Rnd((unsigned)n + 1); runs++;
+            int step = 0, bad = 0, hist[6] = { 0 };
+            for (; step < FUZZ_STEPS && !bad; step++) {
+                unsigned r = St15Rnd(100); memmove(hist + 1, hist, 5 * sizeof hist[0]); hist[0] = (int)r;
+                SetKey(VK_CONTROL, FALSE); SetKey(VK_SHIFT, FALSE);
+                if (r < 40) {
+                    unsigned k = St15Rnd(40);
+                    if (k == 0) { OnChar(0xD83D); OnChar(0xDE00); }          /* surrogate pair arrives as two WM_CHAR */
+                    else if (k == 1) OnChar(L'\r');
+                    else OnChar(cs[St15Rnd(sizeof cs / sizeof cs[0] - 1)]);
+                } else if (r < 52) { SetKey(VK_CONTROL, St15Rnd(4) == 0); OnKeyDown(VK_BACK); }
+                else if (r < 60) { SetKey(VK_CONTROL, St15Rnd(4) == 0); OnKeyDown(VK_DELETE); }
+                else if (r < 80) { SetKey(VK_SHIFT, St15Rnd(2)); SetKey(VK_CONTROL, St15Rnd(4) == 0); OnKeyDown((WPARAM)nav[St15Rnd(8)]); }
+                else if (r < 86) { SetKey(VK_CONTROL, TRUE); OnKeyDown('Z'); }
+                else if (r < 90) { SetKey(VK_CONTROL, TRUE); OnKeyDown('Y'); }
+                else if (r < 92) { SetKey(VK_CONTROL, TRUE); OnKeyDown('A'); }
+                else if (r < 94) DoCommand(IDM_DELETE);
+                else if (r < 96) {                       /* a click: never between the halves of a surrogate pair */
+                    size_t q[2]; for (int i = 0; i < 2; i++) { q[i] = St15Rnd((unsigned)DocLen() + 1); if (q[i] > 0 && q[i] < DocLen() && IS_LO(DocAt(q[i]))) q[i]--; }
+                    g_caret = q[0]; g_anchor = St15Rnd(2) ? q[0] : q[1]; BreakUndoMerge(); Refresh(TRUE);
+                }
+                else { for (int i = 0; i < 20; i++) if (!IdleWork()) break; }
+                SetKey(VK_CONTROL, FALSE); SetKey(VK_SHIFT, FALSE);
+                if (bad) {} else if (!St15Caret()) { bad = 1; snprintf(what, sizeof what, " [mode %d seed %d step %d: caret %u anchor %u len %u, last r=%d,%d,%d,%d]", mode, seed, step, (unsigned)g_caret, (unsigned)g_anchor, (unsigned)DocLen(), hist[0], hist[1], hist[2], hist[3]);
+                    for (size_t q = 0; q < DocLen() && q < 24; q++) snprintf(what + strlen(what), sizeof what - strlen(what), " %04X", DocAt(q)); }
+                else if (step % 10 == 0 && !IndexConsistent()) { bad = 1; snprintf(what, sizeof what, " [mode %d seed %d step %d: line index]", mode, seed, step); }
+            }
+            if (!bad) {                         /* undo everything -> the start text; redo everything -> the end text */
+                int guard = 0; while (g_redo.n && guard++ < 100000) Redo();
+                size_t fl = DocLen(); WCHAR *fin = xmalloc((fl + 1) * sizeof(WCHAR)); DocGet(0, fl, fin); fin[fl] = 0;
+                guard = 0; while (g_undo.n && guard++ < 100000) Undo();
+                BOOL a = DocEquals(init) && IndexConsistent();
+                guard = 0; while (g_redo.n && guard++ < 100000) Redo();
+                BOOL b = DocEquals(fin) && IndexConsistent();
+                free(fin);
+                if (!a || !b) bad = 1, snprintf(what, sizeof what, " [mode %d seed %d: undo-all=%d redo-all=%d]", mode, seed, a, b);
+            }
+            fails += bad;
+        }
+    }
+    g_wrap = w0; g_lineNo = l0; g_layoutVer++;
+    snprintf(msg, sizeof msg, "key fuzz: %d runs x %d random keys (typing, IME-less surrogates, Backspace/Delete, Ctrl+word, arrows, Home/End, PgUp/PgDn, Shift selection, Ctrl+Z/Y/A), wrap and line numbers on/off: caret never inside a surrogate pair or out of range, index consistent, undo-all / redo-all exact, failures=%d%s", runs, FUZZ_STEPS, fails, what);
+    STCheck(fails == 0, msg);
+}
+static void ST15Find(void) {
+    char msg[1536];
+    static const WCHAR *const pats[] = { L"ab", L"c", L"abc", L"ca", L"^a", L"c$", L"b" };
+    static const WCHAR *const reps[] = { L"", L"X", L"[$0]", L"\\n", L"<$&>" };
+    int fails = 0, runs = 0; char what[200] = "";
+    g_findOpen = TRUE; g_matchCase = TRUE;
+    for (int seed = 1; seed <= FUZZ_FIND && !fails; seed++) {
+        g_st15Rng = (unsigned)seed * 40503u + 7;
+        size_t n = St15Rnd(80); WCHAR t[96]; for (size_t i = 0; i < n; i++) { unsigned r = St15Rnd(14); t[i] = r == 0 ? L'\n' : L"abcabcabcab"[r % 11]; } t[n] = 0;
+        const WCHAR *p = pats[St15Rnd(7)], *rp = reps[St15Rnd(5)];
+        SetWindowTextW(g_edFind, p); SetWindowTextW(g_edRepl, rp); FindCompile(); runs++;
+        int ep; Regex *re = re_compile((const rechar *)p, (int)wcslen(p), 0, &ep);
+        /* reference: every non-empty match per line, left to right, non-overlapping */
+        size_t ms[200], me[200]; int nm = 0; WCHAR *exp = xmalloc((n * 8 + 8) * sizeof(WCHAR)); size_t en = 0;
+        for (size_t s0 = 0; s0 <= n; ) {
+            size_t e = s0; while (e < n && t[e] != L'\n') e++;
+            int ln = (int)(e - s0), s = 0, cp = 0, caps[2 * RE_NCAP];
+            while (s <= ln && re_search(re, (const rechar *)t + s0, ln, s, caps)) {
+                if (caps[1] == caps[0]) { s = caps[0] + 1; continue; }
+                for (int i = cp; i < caps[0]; i++) exp[en++] = t[s0 + (size_t)i];
+                WCHAR r1[64]; int rl = re_expand((const rechar *)rp, (int)wcslen(rp), (const rechar *)t + s0, caps, (rechar *)r1, 64);
+                for (int i = 0; i < rl; i++) exp[en++] = r1[i];
+                if (nm < 200) { ms[nm] = s0 + (size_t)caps[0]; me[nm] = s0 + (size_t)caps[1]; nm++; }
+                cp = caps[1]; s = caps[1];
+            }
+            for (int i = cp; i < ln; i++) exp[en++] = t[s0 + (size_t)i];
+            if (e < n) exp[en++] = L'\n';
+            s0 = e + 1;
+        }
+        exp[en] = 0;
+        /* find next / previous around the start, wrapping */
+        SetTextForTest(t);
+        for (int k = 0; k < 6 && !fails; k++) {
+            size_t pos = St15Rnd((unsigned)n + 1); BOOL fw = St15Rnd(2) != 0;
+            g_caret = g_anchor = pos;
+            size_t a = 0, b = 0; BOOL got = FindFrom(pos, fw, &a, &b), want = nm > 0; size_t wa = 0, wb = 0;
+            if (nm) {
+                int pick = -1;
+                if (fw) { for (int i = 0; i < nm; i++) if (ms[i] >= pos) { pick = i; break; } if (pick < 0) pick = 0; }
+                else { for (int i = nm - 1; i >= 0; i--) if (ms[i] < pos) { pick = i; break; } if (pick < 0) pick = nm - 1; }
+                wa = ms[pick]; wb = me[pick];
+            }
+            if (got != want || (got && (a != wa || b != wb))) { fails++; snprintf(what, sizeof what, " [seed %d /%s/ text \"%s\" find %s pos %u: got %d [%u,%u) want %d [%u,%u)]", seed, W2U(p), W2U(t), fw ? "next" : "prev", (unsigned)pos, got, (unsigned)a, (unsigned)b, want, (unsigned)wa, (unsigned)wb); }
+        }
+        if (!fails) {
+            SetTextForTest(t); size_t before = DocLen(); (void)before;
+            DoReplaceAll();
+            if (!DocEquals(exp) || !IndexConsistent()) { fails++; snprintf(what, sizeof what, " [seed %d replace-all /%s/ -> %s]", seed, W2U(p), W2U(rp)); }
+            else { while (g_undo.n) Undo(); if (!DocEquals(t)) { fails++; snprintf(what, sizeof what, " [seed %d replace-all undo]", seed); } }
+        }
+        free(exp); re_free(re);
+    }
+    SetWindowTextW(g_edFind, L""); SetWindowTextW(g_edRepl, L""); FindCompile(); FindHide(); g_matchCase = FALSE;
+    snprintf(msg, sizeof msg, "find next/previous with wrap-around and replace-all (+undo) vs a naive per-line reference: %d random cases, failures=%d%s", runs, fails, what);
+    STCheck(fails == 0, msg);
+}
+#endif
 static void RunSelfTest(void) {
     char buf[512];
     g_stf = _wfopen(g_stlog, L"w");
@@ -5292,10 +5468,10 @@ static void RunSelfTest(void) {
         static const WCHAR *const wl[] = { L"abc def_ghi XYZ ;:,.!?()[]{}<>@#$%^&*~|", L"長井文章をへんかんすると下線が長くなります。、「」『』",
             L"𠮷野家😀と絵文字 ✓★→①", L"ｱｲｳ半角ｶﾅ ﾃｽﾄ mixed 全角ＡＢＣ　x", L"The quick brown fox jumps over the lazy dog 0123456789",
             L"AVAWATAYToTaFaLTPAVAyWaWe ffi fl Ta.Yo" };
-        int f0 = g_fontIdx; UINT d0 = g_dpi; int worstD = 0, worstPix = 0, combos = 0;
+        int f0 = g_fontIdx; UINT d0 = g_dpi; int worstD = 0, worstPix = 0;
         char wd[128] = "-", wp[128] = "-";
         for (int f = 0; f < NFONTS; f++) for (int di = 0; di < 2; di++) {
-            g_fontIdx = f; g_dpi = di ? 144 : 96; SetupFont(); combos++;
+            g_fontIdx = f; g_dpi = di ? 144 : 96; SetupFont();
             for (int li = 0; li < 6; li++) {
                 SetDocText(wl[li], wcslen(wl[li])); ResetDoc();
                 WCHAR t[256]; int n = LineCopy(0, FALSE, t, 256), md = 0;
@@ -5610,6 +5786,9 @@ static void RunSelfTest(void) {
     }
     /* ================= v1.4 ================= */
     ST14(buf);
+#ifdef CBE_FULL_SELFTEST
+    ST15Load(); ST15Keys(); ST15Find();
+#endif
     STSave(buf);
     snprintf(buf, sizeof buf, "RESULT: %s (%d checks, %d failures)\n", g_stfail ? "FAIL" : "PASS", g_stcount, g_stfail);
     STLog("%s", buf);
